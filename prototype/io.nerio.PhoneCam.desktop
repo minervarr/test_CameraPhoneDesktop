@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Phone Camera
+Comment=Use your phone as a webcam in any app
+Exec=phone-cam --gui
+Icon=camera-web
+Terminal=false
+Categories=AudioVideo;Video;
+Keywords=webcam;camera;phone;scrcpy;v4l2;
+StartupNotify=true
+StartupWMClass=io.nerio.PhoneCam

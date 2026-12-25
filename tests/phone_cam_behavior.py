@@ -1,4 +1,4 @@
-"""Behavior test of prototype/phone-cam on its argument-validation paths (no phone, scrcpy or v4l2loopback).
+"""Behavior test of prototype/phone-cam (in this repository) on its argument-validation paths (no phone, scrcpy or v4l2loopback).
 usage: phone_cam_behavior.py <src_dir>"""
 import os
 import pathlib

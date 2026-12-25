@@ -1,0 +1,226 @@
+#!/usr/bin/env bash
+# phone-cam — expose the phone's camera as a V4L2 device for OBS, browsers, etc.
+set -euo pipefail
+
+die() { printf 'phone-cam: %s\n' "$*" >&2; exit 1; }
+
+SELF=$(readlink -f "$0")
+
+set_device() {
+    DEV_NUM=$1
+    [[ $DEV_NUM =~ ^[0-9]+$ ]] ||
+        die "PHONE_CAM_DEV must be a device number (for example 10)"
+    DEV="/dev/video${DEV_NUM}"
+}
+
+set_label() {
+    LABEL=$(printf '%s' "$1" | tr -c 'A-Za-z0-9_.-' '_')
+    LABEL=${LABEL:-scrcpy}
+}
+
+set_device "${PHONE_CAM_DEV:-10}"
+set_label "${PHONE_CAM_LABEL:-scrcpy}"
+
+SIZE="${PHONE_CAM_SIZE-1920x1080}"
+FACING="${PHONE_CAM_FACING:-front}"
+FPS="${PHONE_CAM_FPS:-}"
+CAM_ID="${PHONE_CAM_ID:-}"
+MODPROBE_CONF=/etc/modprobe.d/v4l2loopback.conf
+MODULES_LOAD_CONF=/etc/modules-load.d/v4l2loopback.conf
+
+usage() {
+    cat <<'EOF'
+Usage: phone-cam [--setup] [scrcpy options...]
+
+Streams the phone's camera into a v4l2loopback device so other apps can
+use it as a webcam. Extra options are passed straight to scrcpy.
+
+  --setup    Set up the virtual camera (one-time). May ask for your
+             administrator password. The GUI can do this for you.
+  --gui      Open the GTK control panel (rotate, flip, pick camera).
+
+Environment overrides:
+  PHONE_CAM_DEV=10            device number -> /dev/video10
+  PHONE_CAM_SIZE=1920x1080    camera size (empty for scrcpy's default)
+  PHONE_CAM_FACING=front      front|back|external
+  PHONE_CAM_FPS=30            camera fps (empty for scrcpy's default)
+  PHONE_CAM_ID=<id>           camera id instead of --camera-facing
+  PHONE_CAM_LABEL=scrcpy      loopback card label (spaces become _)
+  PHONE_CAM_DRY_RUN=1         print the scrcpy command, do not run it
+EOF
+}
+
+# Run a command with administrator rights. In a terminal this uses sudo;
+# from a desktop launcher it can use an askpass helper or pkexec.
+run_as_root() {
+    local sudo_bin pkexec_bin
+    sudo_bin=$(command -v sudo 2>/dev/null || true)
+    pkexec_bin=$(command -v pkexec 2>/dev/null || true)
+
+    if [[ ${EUID:-$(id -u)} -eq 0 ]]; then
+        "$@"
+    elif [[ -t 0 && -n $sudo_bin ]]; then
+        "$sudo_bin" "$@"
+    elif [[ -n ${SUDO_ASKPASS:-} && -n $sudo_bin ]]; then
+        "$sudo_bin" -A "$@"
+    elif [[ -n $pkexec_bin ]]; then
+        "$pkexec_bin" --disable-internal-agent "$@"
+    else
+        die "administrator rights are required; run 'phone-cam --setup' in a terminal"
+    fi
+}
+
+wait_writable() {
+    local i
+    for i in {1..30}; do
+        if [[ -w $DEV ]]; then
+            return 0
+        fi
+        sleep 0.1
+    done
+    return 1
+}
+
+module_loaded() {
+    [[ -d /sys/module/v4l2loopback ]]
+}
+
+load_module() {
+    local modprobe
+    modprobe=$(command -v modprobe) || die "modprobe not found"
+
+    if module_loaded; then
+        if [[ -e $DEV ]]; then
+            return 0
+        fi
+
+        printf 'phone-cam: reloading v4l2loopback for %s\n' "$DEV" >&2
+        run_as_root "$modprobe" -r v4l2loopback ||
+            die "cannot reload v4l2loopback (is another app using it?); close it and try again"
+    fi
+
+    run_as_root "$modprobe" v4l2loopback \
+        video_nr="$DEV_NUM" card_label="$LABEL" exclusive_caps=1 ||
+        die "could not load v4l2loopback"
+    wait_writable || die "$DEV did not appear after loading v4l2loopback"
+}
+
+do_setup() {
+    [[ ${EUID:-$(id -u)} -eq 0 ]] || die "internal error: setup must run as root"
+    modinfo -n v4l2loopback >/dev/null 2>&1 ||
+        die "v4l2loopback is not installed: sudo pacman -S v4l2loopback-dkms"
+
+    printf 'options v4l2loopback video_nr=%s card_label=%s exclusive_caps=1\n' \
+        "$DEV_NUM" "$LABEL" > "$MODPROBE_CONF" ||
+        die "cannot write $MODPROBE_CONF"
+    printf 'v4l2loopback\n' > "$MODULES_LOAD_CONF" ||
+        die "cannot write $MODULES_LOAD_CONF"
+
+    printf 'phone-cam: wrote %s\n' "$MODPROBE_CONF"
+    printf 'phone-cam: wrote %s\n' "$MODULES_LOAD_CONF"
+
+    load_module
+    wait_writable ||
+        die "$DEV exists but is not writable; add yourself to the video group and sign in again"
+    printf 'phone-cam: virtual camera ready at %s\n' "$DEV"
+}
+
+setup() {
+    if [[ ${EUID:-$(id -u)} -eq 0 ]]; then
+        do_setup
+        return
+    fi
+
+    local sudo_bin pkexec_bin
+    sudo_bin=$(command -v sudo 2>/dev/null || true)
+    pkexec_bin=$(command -v pkexec 2>/dev/null || true)
+
+    if [[ -t 0 && -n $sudo_bin ]]; then
+        exec "$sudo_bin" "$SELF" --setup --dev "$DEV_NUM" --label "$LABEL"
+    fi
+
+    if [[ -n ${SUDO_ASKPASS:-} && -n $sudo_bin ]]; then
+        exec "$sudo_bin" -A "$SELF" --setup --dev "$DEV_NUM" --label "$LABEL"
+    fi
+
+    if [[ -n $pkexec_bin ]]; then
+        exec "$pkexec_bin" --disable-internal-agent \
+            "$SELF" --setup --dev "$DEV_NUM" --label "$LABEL"
+    fi
+
+    die "administrator rights are required; run 'phone-cam --setup' in a terminal"
+}
+
+ensure_device() {
+    if [[ -e $DEV ]]; then
+        return 0
+    fi
+
+    command -v modprobe >/dev/null || die "modprobe not found"
+    modinfo -n v4l2loopback >/dev/null 2>&1 ||
+        die "v4l2loopback is not installed: sudo pacman -S v4l2loopback-dkms"
+
+    load_module
+}
+
+case "${1:-}" in
+    -h|--help)
+        usage
+        exit 0
+        ;;
+    --setup)
+        shift
+        while (($#)); do
+            case $1 in
+                --dev)
+                    [[ $# -ge 2 ]] || die "--dev needs a device number"
+                    set_device "$2"
+                    shift 2
+                    ;;
+                --label)
+                    [[ $# -ge 2 ]] || die "--label needs a value"
+                    set_label "$2"
+                    shift 2
+                    ;;
+                *)
+                    die "unknown setup option: $1"
+                    ;;
+            esac
+        done
+        setup
+        exit 0
+        ;;
+    --gui)
+        exec "$(dirname "$SELF")/phone-cam-gui"
+        ;;
+esac
+
+command -v scrcpy >/dev/null || die "scrcpy not found"
+ensure_device
+
+if ! wait_writable; then
+    die "$DEV is not writable; add yourself to the video group (sudo usermod -aG video $USER) and re-login"
+fi
+
+if command -v fuser >/dev/null 2>&1 && fuser -s "$DEV" 2>/dev/null; then
+    die "$DEV is busy; stop the other stream first"
+fi
+
+args=(--video-source=camera --v4l2-sink="$DEV" --no-playback)
+[[ -n $SIZE ]] && args+=(--camera-size="$SIZE")
+[[ -n $FPS ]] && args+=(--camera-fps="$FPS")
+if [[ -n $CAM_ID ]]; then
+    args+=(--camera-id="$CAM_ID")
+elif [[ -n $FACING ]]; then
+    args+=(--camera-facing="$FACING")
+fi
+
+if [[ -n ${PHONE_CAM_DRY_RUN:-} ]]; then
+    printf 'scrcpy'
+    printf ' %q' "${args[@]}" "$@"
+    printf '\n'
+    exit 0
+fi
+
+printf 'phone-cam: streaming to %s (Ctrl+C to stop)\n' "$DEV"
+exec scrcpy "${args[@]}" "$@"

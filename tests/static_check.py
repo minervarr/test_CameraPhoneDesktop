@@ -8,7 +8,7 @@ bad = []
 
 for f in ["prototype/phone-cam-gui"]:
     try:
-        ast.parse((src / f).read_text(), f)
+        ast.parse((pathlib.Path(__file__).resolve().parents[1] / f).read_text(), f)
         print("ast ok", f)
     except Exception as e:
         bad.append(f"{f}: {e}")

@@ -1,0 +1,1140 @@
+#!/usr/bin/env python3
+"""phone-cam-gui — a friendly GTK4 panel for the phone-cam v4l2 stream."""
+
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+from gi.repository import GLib, Gtk
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+PHONE_CAM = os.path.join(HERE, "phone-cam")
+DEV = os.environ.get("PHONE_CAM_DEV", "10")
+DEV_PATH = f"/dev/video{DEV}"
+LOG = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", "phone-cam-gui.log")
+
+FACING_LABELS = ["Front camera", "Back camera", "External camera"]
+FACING_VALUES = ["front", "back", "external"]
+ROTATIONS = [0, 90, 180, 270]
+SIZE_LABELS = ["1080p (1920 × 1080)", "720p (1280 × 720)", "480p (640 × 480)", "Automatic"]
+SIZE_SHORT = ["1080p", "720p", "480p", "auto"]
+SIZE_VALUES = ["1920x1080", "1280x720", "640x480", ""]
+FPS_LABELS = ["30 fps", "60 fps", "Automatic"]
+FPS_VALUES = ["30", "60", ""]
+
+POLKIT_AGENT_BINARIES = (
+    "/usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1",
+    "/usr/libexec/polkit-gnome-authentication-agent-1",
+    "/usr/lib/polkit-gnome-authentication-agent-1",
+    "/usr/lib/polkit-kde-authentication-agent-1",
+)
+POLKIT_AGENT_NAMES = (
+    "polkit-gnome-authentication-agent-1",
+    "polkit-kde-authentication-agent-1",
+    "hyprpolkitagent",
+    "lxpolkit",
+    "mate-polkit",
+)
+
+
+class PasswordDialog(Gtk.Window):
+    """Small modal dialog for the sudo password."""
+
+    def __init__(self, parent, on_submit, on_cancel, error=None):
+        super().__init__(
+            title="Set Up Virtual Camera",
+            transient_for=parent,
+            modal=True,
+            destroy_with_parent=True,
+        )
+        self.on_submit = on_submit
+        self.on_cancel = on_cancel
+        self.done = False
+        self.set_resizable(False)
+        self.set_default_size(420, -1)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        box.set_margin_top(18)
+        box.set_margin_bottom(18)
+        box.set_margin_start(18)
+        box.set_margin_end(18)
+        self.set_child(box)
+
+        title = Gtk.Label(label="Administrator password", xalign=0)
+        title.add_css_class("title-3")
+        box.append(title)
+
+        message = Gtk.Label(
+            label="The virtual camera needs a one-time system setup. "
+            "Enter your password to allow it.",
+            xalign=0,
+            wrap=True,
+        )
+        message.add_css_class("dim-label")
+        box.append(message)
+
+        if error:
+            error_label = Gtk.Label(label=error, xalign=0, wrap=True)
+            error_label.add_css_class("error")
+            box.append(error_label)
+
+        self.entry = Gtk.PasswordEntry(
+            show_peek_icon=True,
+            placeholder_text="Password",
+        )
+        self.entry.set_property("activates-default", True)
+        self.entry.set_hexpand(True)
+        box.append(self.entry)
+
+        buttons = Gtk.Box(spacing=8, halign=Gtk.Align.END)
+        cancel = Gtk.Button(label="Cancel")
+        cancel.connect("clicked", self._on_cancel)
+        submit = Gtk.Button(label="Set Up")
+        submit.add_css_class("suggested-action")
+        submit.connect("clicked", self._on_submit)
+        self.set_default_widget(submit)
+        buttons.append(cancel)
+        buttons.append(submit)
+        box.append(buttons)
+
+        self.connect("close-request", self._on_close)
+        self.present()
+        self.entry.grab_focus()
+
+    def _on_submit(self, *_args):
+        password = self.entry.get_text()
+        if not password:
+            self.entry.grab_focus()
+            return
+        self.done = True
+        self.close()
+        self.on_submit(password)
+
+    def _on_cancel(self, *_args):
+        if self.done:
+            return
+        self.done = True
+        self.close()
+        self.on_cancel()
+
+    def _on_close(self, *_args):
+        if not self.done:
+            self.done = True
+            self.on_cancel()
+        return False
+
+
+class Window(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Phone Camera")
+        self.set_default_size(480, -1)
+        self.set_size_request(440, -1)
+
+        self.proc = None
+        self.log = None
+        self.started = 0.0
+        self.poll_id = 0
+        self.stop_id = 0
+        self.debounce_id = 0
+        self.stop_deadline = 0.0
+        self.stopping = False
+        self.starting = False
+        self.pending_restart = False
+
+        self.setup_proc = None
+        self.setup_poll_id = 0
+        self.setup_method = None
+        self.start_after_setup = False
+        self.password_dialog = None
+        self.polkit_agent_proc = None
+
+        self.device_state = None
+        self.device_watch_id = 0
+
+        self._build()
+        self._load_env_defaults()
+        self._connect_settings()
+        self._refresh_ui()
+        self._set_initial_status()
+        self.device_watch_id = GLib.timeout_add(1000, self._watch_device)
+        self.connect("close-request", self._on_close)
+
+    # ---------------------------------------------------------------- ui
+
+    def _build(self):
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        root.set_margin_top(18)
+        root.set_margin_bottom(18)
+        root.set_margin_start(18)
+        root.set_margin_end(18)
+        self.set_child(root)
+
+        heading = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        title = Gtk.Label(label="Phone Camera", xalign=0)
+        title.add_css_class("title-1")
+        subtitle = Gtk.Label(
+            label="Use your phone as a webcam in any app.",
+            xalign=0,
+            wrap=True,
+        )
+        subtitle.add_css_class("dim-label")
+        heading.append(title)
+        heading.append(subtitle)
+        root.append(heading)
+
+        self.banner_revealer = Gtk.Revealer()
+        self.banner_revealer.set_transition_type(Gtk.RevealerTransitionType.SLIDE_DOWN)
+        self.banner_revealer.set_transition_duration(180)
+        banner_frame = Gtk.Frame()
+        banner = Gtk.Box(spacing=12)
+        banner.set_margin_top(12)
+        banner.set_margin_bottom(12)
+        banner.set_margin_start(12)
+        banner.set_margin_end(12)
+        self.banner_icon = Gtk.Image.new_from_icon_name("dialog-warning-symbolic")
+        self.banner_icon.set_valign(Gtk.Align.START)
+        self.banner_label = Gtk.Label(xalign=0, wrap=True, hexpand=True)
+        self.setup_button = Gtk.Button(label="Set Up", valign=Gtk.Align.CENTER)
+        self.setup_button.add_css_class("suggested-action")
+        self.setup_button.set_tooltip_text("Run the one-time virtual camera setup.")
+        self.setup_button.connect("clicked", self._on_setup_clicked)
+        banner.append(self.banner_icon)
+        banner.append(self.banner_label)
+        banner.append(self.setup_button)
+        banner_frame.set_child(banner)
+        self.banner_revealer.set_child(banner_frame)
+        root.append(self.banner_revealer)
+
+        settings_frame = Gtk.Frame(label="Camera settings")
+        self.settings_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        self.settings_box.set_margin_top(12)
+        self.settings_box.set_margin_bottom(12)
+        self.settings_box.set_margin_start(12)
+        self.settings_box.set_margin_end(12)
+        settings_frame.set_child(self.settings_box)
+        root.append(settings_frame)
+
+        grid = Gtk.Grid(row_spacing=12, column_spacing=18)
+        self.camera = self._add_row(
+            grid, 0, "Camera", Gtk.DropDown.new_from_strings(FACING_LABELS)
+        )
+        self.rotation = self._add_row(
+            grid,
+            1,
+            "Rotation",
+            Gtk.DropDown.new_from_strings([f"{r}\N{DEGREE SIGN}" for r in ROTATIONS]),
+        )
+        self.mirror = self._add_row(
+            grid, 2, "Mirror horizontally", Gtk.Switch(halign=Gtk.Align.START)
+        )
+        self.flip = self._add_row(
+            grid, 3, "Flip vertically", Gtk.Switch(halign=Gtk.Align.START)
+        )
+        self.settings_box.append(grid)
+        self.settings_box.append(Gtk.Separator())
+
+        advanced = Gtk.Expander(label="Advanced")
+        advanced.set_tooltip_text("Capture resolution and frame rate.")
+        advanced_grid = Gtk.Grid(row_spacing=12, column_spacing=18)
+        advanced_grid.set_margin_top(12)
+        self.size = self._add_row(
+            advanced_grid, 0, "Resolution", Gtk.DropDown.new_from_strings(SIZE_LABELS)
+        )
+        self.fps = self._add_row(
+            advanced_grid, 1, "Frame rate", Gtk.DropDown.new_from_strings(FPS_LABELS)
+        )
+        advanced.set_child(advanced_grid)
+        self.settings_box.append(advanced)
+
+        self.camera.set_tooltip_text("Which phone camera to stream.")
+        self.rotation.set_tooltip_text("Rotate the image.")
+        self.mirror.set_tooltip_text("Mirror the image left to right.")
+        self.flip.set_tooltip_text("Flip the image upside down.")
+        self.size.set_tooltip_text("Camera capture resolution.")
+        self.fps.set_tooltip_text("Camera capture frame rate.")
+
+        footer = Gtk.Box(spacing=12, valign=Gtk.Align.END)
+        status_box = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            spacing=6,
+            hexpand=True,
+        )
+        status_row = Gtk.Box(spacing=8)
+        self.spinner = Gtk.Spinner()
+        self.spinner.set_visible(False)
+        self.status = Gtk.Label(
+            xalign=0,
+            wrap=True,
+            selectable=True,
+            hexpand=True,
+        )
+        self.status.add_css_class("dim-label")
+        status_row.append(self.spinner)
+        status_row.append(self.status)
+        status_box.append(status_row)
+
+        self.details = Gtk.Expander(label="Show details")
+        self.details.set_visible(False)
+        self.details_label = Gtk.Label(
+            xalign=0,
+            wrap=True,
+            selectable=True,
+        )
+        self.details_label.add_css_class("monospace")
+        self.details_label.set_margin_top(6)
+        self.details.set_child(self.details_label)
+        status_box.append(self.details)
+
+        self.button = Gtk.Button(
+            label="Start Camera",
+            valign=Gtk.Align.START,
+        )
+        self.button.set_size_request(160, -1)
+        self.button.add_css_class("suggested-action")
+        self.button.connect("clicked", self._on_toggle)
+
+        footer.append(status_box)
+        footer.append(self.button)
+        root.append(footer)
+
+    @staticmethod
+    def _add_row(grid, row, text, widget):
+        label = Gtk.Label(label=text, xalign=0)
+        widget.set_hexpand(True)
+        grid.attach(label, 0, row, 1, 1)
+        grid.attach(widget, 1, row, 1, 1)
+        return widget
+
+    def _load_env_defaults(self):
+        facing = os.environ.get("PHONE_CAM_FACING", "front").lower()
+        self.camera.set_selected(
+            FACING_VALUES.index(facing) if facing in FACING_VALUES else 0
+        )
+
+        size = os.environ.get("PHONE_CAM_SIZE", "1920x1080")
+        self.size.set_selected(
+            SIZE_VALUES.index(size) if size in SIZE_VALUES else 0
+        )
+
+        fps = os.environ.get("PHONE_CAM_FPS", "")
+        self.fps.set_selected(FPS_VALUES.index(fps) if fps in FPS_VALUES else 2)
+
+    def _connect_settings(self):
+        for widget in (self.camera, self.rotation, self.size, self.fps):
+            widget.connect("notify::selected", self._on_setting_changed)
+        for widget in (self.mirror, self.flip):
+            widget.connect("notify::active", self._on_setting_changed)
+
+    # ------------------------------------------------------------ state
+
+    def _device_state(self):
+        if not os.path.exists(DEV_PATH):
+            return "missing"
+        if not os.access(DEV_PATH, os.W_OK):
+            return "permission"
+        return "ready"
+
+    def _refresh_ui(self):
+        state = self._device_state()
+        self.device_state = state
+        busy_setup = self.setup_proc is not None
+
+        if busy_setup:
+            self.banner_icon.set_from_icon_name("dialog-information-symbolic")
+            self.banner_label.set_text("Setting up the virtual camera…")
+            self.setup_button.set_visible(False)
+            self.banner_revealer.set_reveal_child(True)
+        elif state == "missing":
+            self.banner_icon.set_from_icon_name("dialog-warning-symbolic")
+            self.banner_label.set_text(
+                "The virtual camera isn't set up yet. "
+                "This is a one-time step and only takes a moment."
+            )
+            self.setup_button.set_label("Set Up")
+            self.setup_button.set_visible(True)
+            self.setup_button.set_sensitive(True)
+            self.banner_revealer.set_reveal_child(True)
+        elif state == "permission":
+            self.banner_icon.set_from_icon_name("dialog-error-symbolic")
+            self.banner_label.set_text(
+                "The virtual camera exists, but this account can't open it. "
+                "Sign out and back in; if that doesn't help, add your user "
+                "to the video group."
+            )
+            self.setup_button.set_label("How to Fix")
+            self.setup_button.set_visible(True)
+            self.setup_button.set_sensitive(True)
+            self.banner_revealer.set_reveal_child(True)
+        else:
+            self.banner_revealer.set_reveal_child(False)
+
+        self.button.remove_css_class("suggested-action")
+        self.button.remove_css_class("destructive")
+
+        if busy_setup:
+            self.button.set_label("Setting up…")
+            self.button.set_sensitive(False)
+            self.button.add_css_class("suggested-action")
+        elif self.proc is not None:
+            self.button.set_label("Stopping…" if self.stopping else "Stop Camera")
+            self.button.set_sensitive(not self.stopping)
+            self.button.add_css_class("destructive")
+        elif state == "missing":
+            self.button.set_label("Set Up & Start")
+            self.button.set_sensitive(True)
+            self.button.add_css_class("suggested-action")
+        elif state == "permission":
+            self.button.set_label("Start Camera")
+            self.button.set_sensitive(False)
+            self.button.add_css_class("suggested-action")
+        else:
+            self.button.set_label("Start Camera")
+            self.button.set_sensitive(True)
+            self.button.add_css_class("suggested-action")
+
+        self.settings_box.set_sensitive(not busy_setup and not self.stopping)
+
+    def _set_initial_status(self):
+        if self.device_state == "ready":
+            self._set_status("Ready to start.")
+        elif self.device_state == "missing":
+            self._set_status("Set up the virtual camera to get started.")
+        else:
+            self._set_status("This account can't access the virtual camera.", error=True)
+
+    def _set_status(self, text, error=False):
+        self.status.set_text(text)
+        if error:
+            self.status.remove_css_class("dim-label")
+        else:
+            self.status.add_css_class("dim-label")
+
+    def _set_spinner(self, active):
+        self.spinner.set_visible(active)
+        if active:
+            self.spinner.start()
+        else:
+            self.spinner.stop()
+
+    def _watch_device(self):
+        state = self._device_state()
+        if state != self.device_state:
+            self._refresh_ui()
+            if self.proc is None and self.setup_proc is None:
+                if state == "ready":
+                    self._set_status("Virtual camera ready.")
+                elif state == "missing":
+                    self._set_status("Set up the virtual camera to get started.")
+                else:
+                    self._set_status(
+                        "This account can't access the virtual camera.",
+                        error=True,
+                    )
+        return True
+
+    # ------------------------------------------------------------ setup
+
+    def _on_setup_clicked(self, _button):
+        if self._device_state() == "permission":
+            self._show_permission_help()
+        else:
+            self.setup(then_start=False)
+
+    def setup(self, then_start=False):
+        if self.password_dialog is not None:
+            self.start_after_setup = self.start_after_setup or then_start
+            self.password_dialog.present()
+            return
+        if self.setup_proc is not None:
+            self.start_after_setup = self.start_after_setup or then_start
+            return
+        if self.proc is not None:
+            self._set_status("Stop the camera first, then set up the virtual camera.")
+            return
+
+        state = self._device_state()
+        if state == "ready":
+            if then_start:
+                self.start()
+            return
+        if state == "permission":
+            self._show_permission_help()
+            return
+
+        self.start_after_setup = then_start
+        self._clear_details()
+
+        # Try polkit first. If no agent is available, pkexec exits 127
+        # and we fall back to the sudo password dialog.
+        if shutil.which("pkexec"):
+            self._ensure_polkit_agent()
+            self._set_status("Waiting for system authentication…")
+            self._run_setup(None, use_polkit=True)
+            return
+
+        self._start_sudo_setup()
+
+    def _start_sudo_setup(self, fallback=False):
+        sudo_bin = shutil.which("sudo")
+        if not sudo_bin:
+            self._show_error(
+                "Administrator access isn't available.",
+                "Neither polkit nor sudo could be used.",
+            )
+            self.start_after_setup = False
+            self._refresh_ui()
+            return
+
+        self._clear_details()
+        self._set_status(
+            "System authentication didn't work. "
+            "Enter your administrator password instead."
+            if fallback
+            else "Checking administrator access…"
+        )
+
+        try:
+            passwordless = subprocess.run(
+                [sudo_bin, "-n", "true"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+                check=False,
+            ).returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            passwordless = False
+
+        if passwordless:
+            self._run_setup(None)
+        else:
+            if not fallback:
+                self._set_status(
+                    "Enter your administrator password to set up the virtual camera."
+                )
+            self._ask_password()
+
+    def _ensure_polkit_agent(self):
+        if not shutil.which("pkexec"):
+            return False
+        if self.polkit_agent_proc is not None:
+            if self.polkit_agent_proc.poll() is not None:
+                self.polkit_agent_proc = None
+        if self._polkit_agent_running():
+            return True
+
+        agent = self._find_polkit_agent()
+        if not agent:
+            return False
+
+        self._set_status("Preparing system authentication…")
+        try:
+            self.polkit_agent_proc = subprocess.Popen(
+                [agent],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except OSError:
+            self.polkit_agent_proc = None
+            return False
+
+        # Give the agent a moment to register with polkitd.
+        time.sleep(0.6)
+        if self.polkit_agent_proc.poll() is not None:
+            self.polkit_agent_proc = None
+            return False
+        return True
+
+    @staticmethod
+    def _polkit_agent_running():
+        for pid in os.listdir("/proc"):
+            if not pid.isdigit():
+                continue
+            try:
+                exe = os.readlink(f"/proc/{pid}/exe")
+            except OSError:
+                continue
+            if any(name in exe for name in POLKIT_AGENT_NAMES):
+                return True
+        return False
+
+    @staticmethod
+    def _find_polkit_agent():
+        for path in POLKIT_AGENT_BINARIES:
+            if os.access(path, os.X_OK):
+                return path
+        for name in POLKIT_AGENT_NAMES:
+            path = shutil.which(name)
+            if path:
+                return path
+        return None
+
+    def _ask_password(self, error=None):
+        if self.password_dialog is not None:
+            self.password_dialog.present()
+            return
+        self.password_dialog = PasswordDialog(
+            self,
+            self._on_password_submitted,
+            self._on_password_canceled,
+            error=error,
+        )
+
+    def _on_password_submitted(self, password):
+        self.password_dialog = None
+        self._run_setup(password)
+
+    def _on_password_canceled(self):
+        self.password_dialog = None
+        self.start_after_setup = False
+        self._clear_details()
+        self._set_status("Setup canceled.")
+        self._set_spinner(False)
+        self._refresh_ui()
+
+    def _run_setup(self, password, use_polkit=False):
+        if self.setup_proc is not None:
+            return
+        if self.log:
+            self.log.close()
+            self.log = None
+        self._clear_details()
+
+        setup_args = [
+            "--setup",
+            "--dev",
+            DEV,
+            "--label",
+            os.environ.get("PHONE_CAM_LABEL", "scrcpy"),
+        ]
+
+        if use_polkit:
+            pkexec_bin = shutil.which("pkexec")
+            if not pkexec_bin:
+                self._start_sudo_setup(fallback=True)
+                return
+            cmd = [
+                pkexec_bin,
+                "--disable-internal-agent",
+                PHONE_CAM,
+                *setup_args,
+            ]
+            stdin = subprocess.DEVNULL
+            self.setup_method = "pkexec"
+        else:
+            sudo_bin = shutil.which("sudo")
+            if not sudo_bin:
+                self._show_error("Setup couldn't start.", "sudo is not installed.")
+                self._refresh_ui()
+                return
+            if password is None:
+                cmd = [sudo_bin, "-n", "--", PHONE_CAM, *setup_args]
+                stdin = subprocess.DEVNULL
+            else:
+                cmd = [
+                    sudo_bin,
+                    "-S",
+                    "-p",
+                    "",
+                    "--",
+                    PHONE_CAM,
+                    *setup_args,
+                ]
+                stdin = subprocess.PIPE
+            self.setup_method = "sudo"
+
+        try:
+            self.log = open(LOG, "w")
+            self.setup_proc = subprocess.Popen(
+                cmd,
+                stdin=stdin,
+                stdout=subprocess.DEVNULL,
+                stderr=self.log,
+                text=True,
+                env=dict(os.environ),
+            )
+        except OSError as err:
+            if self.log:
+                self.log.close()
+                self.log = None
+            self.setup_proc = None
+            self.setup_method = None
+            self._show_error("Setup couldn't start.", str(err))
+            self._refresh_ui()
+            return
+
+        if password is not None and self.setup_proc.stdin is not None:
+            try:
+                self.setup_proc.stdin.write(password + "\n")
+                self.setup_proc.stdin.flush()
+                self.setup_proc.stdin.close()
+            except (BrokenPipeError, OSError):
+                pass
+
+        self._set_status(
+            "Waiting for system authentication…"
+            if use_polkit
+            else "Setting up the virtual camera…"
+        )
+        self._set_spinner(True)
+        self._refresh_ui()
+        self.setup_poll_id = GLib.timeout_add(200, self._poll_setup)
+
+    def _poll_setup(self):
+        proc = self.setup_proc
+        if proc is None:
+            self.setup_poll_id = 0
+            return False
+
+        code = proc.poll()
+        if code is None:
+            return True
+
+        self.setup_poll_id = 0
+        self._setup_exited(code)
+        return False
+
+    def _setup_exited(self, code):
+        if self.setup_proc is None:
+            return
+
+        method = self.setup_method
+        self.setup_method = None
+        self.setup_proc = None
+        if self.setup_poll_id:
+            GLib.source_remove(self.setup_poll_id)
+            self.setup_poll_id = 0
+        if self.log:
+            self.log.close()
+            self.log = None
+
+        self._set_spinner(False)
+        tail = self._log_tail()
+        ready = self._device_state() == "ready"
+
+        if code == 0 and ready:
+            self._set_status("Virtual camera ready.")
+            self._clear_details()
+            self._refresh_ui()
+            if self.start_after_setup:
+                self.start_after_setup = False
+                self.start()
+            return
+
+        if code == 0 and not ready:
+            self._show_error(
+                "Setup finished, but the virtual camera still isn't available.",
+                tail or "No details were reported.",
+            )
+            self.start_after_setup = False
+            self._refresh_ui()
+            return
+
+        if method == "pkexec":
+            if code == 126:
+                self._set_status("Setup canceled.")
+                self.start_after_setup = False
+                self._refresh_ui()
+                return
+            if code == 127:
+                if shutil.which("sudo"):
+                    self._start_sudo_setup(fallback=True)
+                else:
+                    self._show_error(
+                        "Administrator access isn't available.",
+                        tail or "No polkit authentication agent is running.",
+                    )
+                    self.start_after_setup = False
+                    self._refresh_ui()
+                return
+            self._show_error(
+                self._friendly_setup_error(tail),
+                tail or "No details were reported.",
+            )
+            self.start_after_setup = False
+            self._refresh_ui()
+            return
+
+        if self._setup_auth_failed(tail):
+            self._set_status("That password wasn't accepted.", error=True)
+            self._refresh_ui()
+            self._ask_password(error="That password wasn't accepted. Try again.")
+            return
+
+        self._show_error(
+            self._friendly_setup_error(tail),
+            tail or "No details were reported.",
+        )
+        self.start_after_setup = False
+        self._refresh_ui()
+
+    @staticmethod
+    def _setup_auth_failed(tail):
+        text = tail.lower()
+        if "terminal is required" in text or "not in the sudoers" in text:
+            return False
+        return any(
+            phrase in text
+            for phrase in (
+                "sorry, try again",
+                "incorrect password",
+                "a password is required",
+                "no password was provided",
+                "authentication failure",
+            )
+        )
+
+    @staticmethod
+    def _friendly_setup_error(tail):
+        text = tail.lower()
+        if "not in the sudoers" in text or "not allowed" in text:
+            return "This account isn't allowed to run administrator commands."
+        if "a terminal is required" in text:
+            return "Administrator access isn't available from this session."
+        if "v4l2loopback is not installed" in text:
+            return "Virtual camera support isn't installed."
+        if "cannot reload" in text or "is busy" in text:
+            return "The virtual camera is in use. Close other camera apps and try again."
+        return "Setup didn't finish."
+
+    def _show_permission_help(self):
+        self._show_error(
+            "The virtual camera isn't accessible to this account.",
+            "Add your user to the video group, then sign out and back in:\n\n"
+            "    sudo usermod -aG video $USER",
+        )
+
+    # ------------------------------------------------------------ stream
+
+    def _on_toggle(self, _button):
+        if self.setup_proc is not None:
+            return
+        if self.proc is not None:
+            self.stop()
+            return
+
+        state = self._device_state()
+        if state == "missing":
+            self.setup(then_start=True)
+        elif state == "permission":
+            self._show_permission_help()
+        else:
+            self.start()
+
+    def start(self):
+        if self.proc is not None or self.setup_proc is not None:
+            return
+
+        state = self._device_state()
+        if state != "ready":
+            if state == "missing":
+                self.setup(then_start=True)
+            else:
+                self._show_permission_help()
+            return
+
+        if self.debounce_id:
+            GLib.source_remove(self.debounce_id)
+            self.debounce_id = 0
+
+        env = dict(os.environ)
+        env["PHONE_CAM_FACING"] = FACING_VALUES[self.camera.get_selected()]
+        env["PHONE_CAM_SIZE"] = SIZE_VALUES[self.size.get_selected()]
+        env["PHONE_CAM_FPS"] = FPS_VALUES[self.fps.get_selected()]
+        env.pop("PHONE_CAM_ID", None)
+        env.pop("PHONE_CAM_DRY_RUN", None)
+
+        cmd = [PHONE_CAM, f"--capture-orientation={self._orientation()}"]
+
+        try:
+            self.log = open(LOG, "w")
+            self.proc = subprocess.Popen(
+                cmd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=self.log,
+            )
+        except OSError as err:
+            if self.log:
+                self.log.close()
+                self.log = None
+            self._show_error(
+                "Couldn't start the camera.",
+                f"Cannot run {PHONE_CAM}: {err}",
+            )
+            self._refresh_ui()
+            return
+
+        self.started = time.monotonic()
+        self.stopping = False
+        self.starting = True
+        self.pending_restart = False
+        self._clear_details()
+        self._set_status("Starting camera…")
+        self._set_spinner(True)
+        self._refresh_ui()
+        self.poll_id = GLib.timeout_add(250, self._poll)
+
+    def _poll(self):
+        proc = self.proc
+        if proc is None:
+            self.poll_id = 0
+            return False
+
+        code = proc.poll()
+        if code is None:
+            if (
+                self.starting
+                and time.monotonic() - self.started > 1.5
+                and not self.stopping
+            ):
+                self.starting = False
+                self._set_spinner(False)
+                self._set_status(f"Camera is live — {self._summary()}")
+                self._refresh_ui()
+            return True
+
+        self.poll_id = 0
+        self.starting = False
+        self._exited(code)
+        return False
+
+    def stop(self, restart=False):
+        self.pending_restart = restart
+        if self.debounce_id:
+            GLib.source_remove(self.debounce_id)
+            self.debounce_id = 0
+
+        if self.proc is None:
+            if restart:
+                self.start()
+            return
+
+        self.stopping = True
+        self.starting = False
+        self._set_status("Applying settings…" if restart else "Stopping camera…")
+        self._set_spinner(True)
+        self._refresh_ui()
+        self.settings_box.set_sensitive(False)
+        self.proc.terminate()
+        self.stop_deadline = time.monotonic() + 3.0
+        if not self.stop_id:
+            self.stop_id = GLib.timeout_add(100, self._wait_stop)
+
+    def _wait_stop(self):
+        proc = self.proc
+        if proc is None:
+            self.stop_id = 0
+            return False
+
+        code = proc.poll()
+        if code is not None:
+            self.stop_id = 0
+            self._exited(code)
+            return False
+
+        if time.monotonic() > self.stop_deadline:
+            proc.kill()
+            self.stop_deadline = time.monotonic() + 1.0
+        return True
+
+    def _exited(self, code):
+        if self.proc is None:
+            return
+
+        self.proc = None
+        if self.poll_id:
+            GLib.source_remove(self.poll_id)
+            self.poll_id = 0
+        if self.stop_id:
+            GLib.source_remove(self.stop_id)
+            self.stop_id = 0
+        if self.log:
+            self.log.close()
+            self.log = None
+
+        self.starting = False
+        self._set_spinner(False)
+
+        was_stopping = self.stopping
+        self.stopping = False
+
+        if was_stopping:
+            if not self.pending_restart:
+                self._set_status("Camera stopped.")
+        else:
+            tail = self._log_tail()
+            if time.monotonic() - self.started > 2.0:
+                message = "The camera stopped unexpectedly."
+            else:
+                message = self._friendly_stream_error(tail)
+            self._show_error(message, tail)
+
+        self._refresh_ui()
+
+        if self.pending_restart and was_stopping:
+            self.pending_restart = False
+            self.start()
+        else:
+            self.pending_restart = False
+
+    @staticmethod
+    def _friendly_stream_error(tail):
+        text = tail.lower()
+        if "is busy" in text:
+            return "The virtual camera is already in use. Close the other app and try again."
+        if "not writable" in text:
+            return "This account doesn't have permission to use the virtual camera."
+        if "v4l2loopback is not installed" in text:
+            return "Virtual camera support isn't installed."
+        if "scrcpy not found" in text:
+            return "scrcpy isn't installed."
+        if "unauthorized" in text:
+            return "Unlock your phone and allow USB debugging, then try again."
+        if "offline" in text:
+            return "The phone is offline. Reconnect it and try again."
+        if "adb not found" in text or "adb: not found" in text:
+            return "adb isn't installed."
+        if "adb" in text and (
+            "not found" in text or "no devices" in text or "could not find" in text
+        ):
+            return "The phone isn't connected. Check the USB cable or wireless debugging."
+        if "no camera" in text or ("could not find" in text and "camera" in text):
+            return "The phone camera couldn't be opened."
+        return "Couldn't start the camera."
+
+    def _log_tail(self):
+        try:
+            with open(LOG, encoding="utf-8", errors="replace") as log:
+                lines = [line.strip() for line in log if line.strip()]
+        except OSError:
+            return ""
+        return "\n".join(lines[-4:])
+
+    def _show_error(self, message, details=""):
+        self._set_status(message, error=True)
+        self.details_label.set_text(details)
+        self.details.set_visible(bool(details))
+        self.details.set_expanded(False)
+
+    def _clear_details(self):
+        self.details_label.set_text("")
+        self.details.set_visible(False)
+        self.details.set_expanded(False)
+
+    # ------------------------------------------------------------ values
+
+    def _effective_orientation(self):
+        rotation = ROTATIONS[self.rotation.get_selected()]
+        mirror = self.mirror.get_active()
+        flip = self.flip.get_active()
+
+        # "flipN" means horizontal flip, then rotation N. A vertical flip is
+        # a horizontal flip plus 180 degrees; both flips cancel out.
+        if mirror and flip:
+            mirror = False
+            rotation = (rotation + 180) % 360
+        elif flip:
+            mirror = True
+            rotation = (rotation + 180) % 360
+
+        return rotation, mirror
+
+    def _orientation(self):
+        rotation, mirror = self._effective_orientation()
+        return f"{'flip' if mirror else ''}{rotation}"
+
+    def _summary(self):
+        rotation, mirror = self._effective_orientation()
+        parts = [
+            FACING_LABELS[self.camera.get_selected()],
+            f"{rotation}\N{DEGREE SIGN}",
+            SIZE_SHORT[self.size.get_selected()],
+        ]
+        if mirror:
+            parts[1] += " flipped"
+        fps_index = self.fps.get_selected()
+        if FPS_VALUES[fps_index]:
+            parts.append(FPS_LABELS[fps_index])
+        return " · ".join(parts)
+
+    def _on_setting_changed(self, *_args):
+        if self.proc is None or self.stopping or self.setup_proc is not None:
+            return
+        if self.debounce_id:
+            GLib.source_remove(self.debounce_id)
+        self.debounce_id = GLib.timeout_add(350, self._apply_change)
+
+    def _apply_change(self):
+        self.debounce_id = 0
+        if self.proc is not None:
+            self.stop(restart=True)
+        return False
+
+    # ------------------------------------------------------------ close
+
+    def _on_close(self, *_args):
+        for attr in (
+            "device_watch_id",
+            "debounce_id",
+            "poll_id",
+            "stop_id",
+            "setup_poll_id",
+        ):
+            source_id = getattr(self, attr)
+            if source_id:
+                GLib.source_remove(source_id)
+                setattr(self, attr, 0)
+
+        if self.password_dialog is not None:
+            self.password_dialog.destroy()
+            self.password_dialog = None
+
+        for proc in (self.setup_proc, self.proc):
+            if proc is not None and proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+
+        self.setup_proc = None
+        self.proc = None
+        if self.polkit_agent_proc is not None:
+            if self.polkit_agent_proc.poll() is None:
+                self.polkit_agent_proc.terminate()
+                try:
+                    self.polkit_agent_proc.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    self.polkit_agent_proc.kill()
+            self.polkit_agent_proc = None
+        if self.log:
+            self.log.close()
+            self.log = None
+        return False
+
+
+class App(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="io.nerio.PhoneCam")
+
+    def do_activate(self):
+        window = self.props.active_window or Window(self)
+        window.present()
+
+
+def main():
+    if not os.access(PHONE_CAM, os.X_OK):
+        sys.exit(f"phone-cam-gui: {PHONE_CAM} is missing or not executable")
+    return App().run(sys.argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -14,7 +14,7 @@ set(CPD_DOC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../doc-phonecam" CACHE PATH
     "Path of the CameraPhoneDesktop documentation repository (doc-phonecam)")
 get_filename_component(CPD_SRC_DIR "${CPD_SRC_DIR}" ABSOLUTE BASE_DIR "${CMAKE_BINARY_DIR}")
 get_filename_component(CPD_DOC_DIR "${CPD_DOC_DIR}" ABSOLUTE BASE_DIR "${CMAKE_BINARY_DIR}")
-if(NOT EXISTS "${CPD_SRC_DIR}/prototype/phone-cam")
+if(NOT EXISTS "${CPD_SRC_DIR}/scripts/bootstrap.sh")
   message(FATAL_ERROR
     "test-phonecam: the program (src-phonecam) was not found at '${CPD_SRC_DIR}'.\n"
     "Clone/place src-phonecam next to test-phonecam, or pass -DCPD_SRC_DIR=/path/to/src-phonecam.")
@@ -29,12 +29,14 @@ enable_testing()
 
 # bash -n of every shell script (the originals had no test; same check used for the baseline)
 set(_sh scripts/bootstrap.sh scripts/check-pins.sh scripts/linux/build.sh scripts/linux/run.sh
-        scripts/android/build.sh prototype/phone-cam)
+        scripts/android/build.sh)
 foreach(s ${_sh})
   string(MAKE_C_IDENTIFIER "${s}" _id)
   add_test(NAME cpd_bash_syntax_${_id} COMMAND ${BASH_EXECUTABLE} -n "${CPD_SRC_DIR}/${s}")
 endforeach()
 
+# The prototype lives in this repository (prototype/): it is not a product.
+add_test(NAME cpd_bash_syntax_prototype_phone_cam COMMAND ${BASH_EXECUTABLE} -n "${CMAKE_CURRENT_SOURCE_DIR}/prototype/phone-cam")
 add_test(NAME cpd_static_check
          COMMAND ${Python3_EXECUTABLE} -B -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/static_check.py "${CPD_SRC_DIR}")
 
@@ -49,4 +51,4 @@ endif()
 
 # Behavior of prototype/phone-cam: --help and the argument validation paths (no hardware needed).
 add_test(NAME cpd_phone_cam_behavior
-         COMMAND ${Python3_EXECUTABLE} -B -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/phone_cam_behavior.py "${CPD_SRC_DIR}")
+         COMMAND ${Python3_EXECUTABLE} -B -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/phone_cam_behavior.py "${CMAKE_CURRENT_SOURCE_DIR}")
