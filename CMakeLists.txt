@@ -46,3 +46,7 @@ if(NOT EXISTS "${CPD_SRC_DIR}/CMakeLists.txt")
   set_tests_properties(cpd_build_script_reports_missing_cmakelists PROPERTIES
       PASS_REGULAR_EXPRESSION "CMakeLists.txt is missing")
 endif()
+
+# Behavior of prototype/phone-cam: --help and the argument validation paths (no hardware needed).
+add_test(NAME cpd_phone_cam_behavior
+         COMMAND ${Python3_EXECUTABLE} -B -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/phone_cam_behavior.py "${CPD_SRC_DIR}")
