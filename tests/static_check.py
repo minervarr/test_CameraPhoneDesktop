@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Smoke checks of src-phonecam (python syntax, submodule declaration, no secrets, no absolute paths).
+"""Smoke checks of src_Phonecam (python syntax, submodule declaration, no secrets, no absolute paths).
 usage: static_check.py <src_dir>"""
 import ast, pathlib, re, subprocess, sys
 
@@ -14,8 +14,8 @@ for f in ["prototype/phone-cam-gui"]:
         bad.append(f"{f}: {e}")
 
 gm = (src / ".gitmodules").read_text()
-if "https://github.com/minervarr/src-pro-camera.git" not in gm:
-    bad.append(".gitmodules: src-pro-camera url missing")
+if "https://github.com/minervarr/src_ProCamera.git" not in gm:
+    bad.append(".gitmodules: src_ProCamera url missing")
 if "audio_engine" in gm:
     bad.append(".gitmodules: an engine must not be nested here")
 

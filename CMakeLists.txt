@@ -1,26 +1,26 @@
-# test-phonecam: smoke tests of the CameraPhoneDesktop repository (PhoneCam).
-# The program files live in a SIBLING repository (src-phonecam); the documentation in doc-phonecam.
+# test_Phonecam: smoke tests of the CameraPhoneDesktop repository (PhoneCam).
+# The program files live in a SIBLING repository (src_Phonecam); the documentation in doc_Phonecam.
 # The original repository had NO tests and NO CMakeLists.txt (Phase 1 of the roadmap not started: the desktop app
 # is not written yet). The tests here are static smoke tests of the scripts and of the repository layout; they need
 # no GPU, phone, adb, scrcpy or v4l2loopback. Nothing is compiled.
 #
-#   cmake -S test-phonecam -B build && ctest --test-dir build --output-on-failure
+#   cmake -S test_Phonecam -B build && ctest --test-dir build --output-on-failure
 cmake_minimum_required(VERSION 3.22)
 project(camera_phone_desktop_tests VERSION 1.0.0 LANGUAGES NONE)
 
-set(CPD_SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../src-phonecam" CACHE PATH
-    "Path of the CameraPhoneDesktop source repository (src-phonecam)")
-set(CPD_DOC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../doc-phonecam" CACHE PATH
-    "Path of the CameraPhoneDesktop documentation repository (doc-phonecam)")
+set(CPD_SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../src_Phonecam" CACHE PATH
+    "Path of the CameraPhoneDesktop source repository (src_Phonecam)")
+set(CPD_DOC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../doc_Phonecam" CACHE PATH
+    "Path of the CameraPhoneDesktop documentation repository (doc_Phonecam)")
 get_filename_component(CPD_SRC_DIR "${CPD_SRC_DIR}" ABSOLUTE BASE_DIR "${CMAKE_BINARY_DIR}")
 get_filename_component(CPD_DOC_DIR "${CPD_DOC_DIR}" ABSOLUTE BASE_DIR "${CMAKE_BINARY_DIR}")
 if(NOT EXISTS "${CPD_SRC_DIR}/scripts/bootstrap.sh")
   message(FATAL_ERROR
-    "test-phonecam: the program (src-phonecam) was not found at '${CPD_SRC_DIR}'.\n"
-    "Clone/place src-phonecam next to test-phonecam, or pass -DCPD_SRC_DIR=/path/to/src-phonecam.")
+    "test_Phonecam: the program (src_Phonecam) was not found at '${CPD_SRC_DIR}'.\n"
+    "Clone/place src_Phonecam next to test_Phonecam, or pass -DCPD_SRC_DIR=/path/to/src_Phonecam.")
 endif()
 if(NOT EXISTS "${CPD_DOC_DIR}/docs")
-  message(STATUS "test-phonecam: doc-phonecam not found at '${CPD_DOC_DIR}' (no test needs it).")
+  message(STATUS "test_Phonecam: doc_Phonecam not found at '${CPD_DOC_DIR}' (no test needs it).")
 endif()
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
